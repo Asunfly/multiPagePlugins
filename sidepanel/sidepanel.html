@@ -46,7 +46,7 @@
     <div class="data-card">
       <div class="data-row">
         <span class="data-label">VPS</span>
-        <input type="password" id="input-vps-url" class="data-input" placeholder="http://ip:port/management.html#/oauth" />
+        <input type="text" id="input-vps-url" class="data-input" placeholder="http://ip:port/management.html#/oauth" />
       </div>
       <div class="data-row">
         <span class="data-label">Mail</span>
@@ -54,6 +54,7 @@
           <option value="163">163 Mail (mail.163.com)</option>
           <option value="qq">QQ Mail (wx.mail.qq.com)</option>
           <option value="inbucket">Inbucket (custom host)</option>
+          <option value="outlook-api">OutlookEmail API</option>
         </select>
       </div>
       <div class="data-row" id="row-inbucket-host" style="display:none;">
@@ -63,6 +64,14 @@
       <div class="data-row" id="row-inbucket-mailbox" style="display:none;">
         <span class="data-label">Mailbox</span>
         <input type="text" id="input-inbucket-mailbox" class="data-input" placeholder="e.g. zju2001" />
+      </div>
+      <div class="data-row" id="row-outlook-api-base-url" style="display:none;">
+        <span class="data-label">API URL</span>
+        <input type="text" id="input-outlook-api-base-url" class="data-input" placeholder="http://192.168.20.183:5010" />
+      </div>
+      <div class="data-row" id="row-outlook-api-key" style="display:none;">
+        <span class="data-label">API Key</span>
+        <input type="password" id="input-outlook-api-key" class="data-input" placeholder="X-API-Key" />
       </div>
       <div class="data-row">
         <span class="data-label">Email</span>

@@ -30,6 +30,10 @@ const rowInbucketHost = document.getElementById('row-inbucket-host');
 const inputInbucketHost = document.getElementById('input-inbucket-host');
 const rowInbucketMailbox = document.getElementById('row-inbucket-mailbox');
 const inputInbucketMailbox = document.getElementById('input-inbucket-mailbox');
+const rowOutlookApiBaseUrl = document.getElementById('row-outlook-api-base-url');
+const inputOutlookApiBaseUrl = document.getElementById('input-outlook-api-base-url');
+const rowOutlookApiKey = document.getElementById('row-outlook-api-key');
+const inputOutlookApiKey = document.getElementById('input-outlook-api-key');
 const inputRunCount = document.getElementById('input-run-count');
 
 // ============================================================
@@ -96,6 +100,12 @@ async function restoreState() {
     if (state.inbucketMailbox) {
       inputInbucketMailbox.value = state.inbucketMailbox;
     }
+    if (state.outlookApiBaseUrl) {
+      inputOutlookApiBaseUrl.value = state.outlookApiBaseUrl;
+    }
+    if (state.outlookApiKey) {
+      inputOutlookApiKey.value = state.outlookApiKey;
+    }
 
     if (state.stepStatuses) {
       for (const [step, status] of Object.entries(state.stepStatuses)) {
@@ -123,8 +133,47 @@ function syncPasswordField(state) {
 
 function updateMailProviderUI() {
   const useInbucket = selectMailProvider.value === 'inbucket';
+  const useOutlookApi = selectMailProvider.value === 'outlook-api';
   rowInbucketHost.style.display = useInbucket ? '' : 'none';
   rowInbucketMailbox.style.display = useInbucket ? '' : 'none';
+  rowOutlookApiBaseUrl.style.display = useOutlookApi ? '' : 'none';
+  rowOutlookApiKey.style.display = useOutlookApi ? '' : 'none';
+  btnFetchEmail.disabled = useOutlookApi;
+  btnFetchEmail.title = useOutlookApi ? 'OutlookEmail API 模式请手动填写 Hotmail 邮箱' : '';
+}
+
+async function promptManualCode(step, reason = '') {
+  while (true) {
+    const message = [
+      `Step ${step} 未自动获取到验证码。`,
+      reason ? `原因: ${reason}` : '',
+      '请输入 6 位验证码后继续，取消则停止当前步骤。',
+    ].filter(Boolean).join('\n');
+
+    const raw = window.prompt(message, '');
+    if (raw === null) {
+      await chrome.runtime.sendMessage({
+        type: 'CANCEL_MANUAL_CODE',
+        source: 'sidepanel',
+        payload: { reason: `Step ${step} manual verification code entry was cancelled.` },
+      });
+      showToast(`Step ${step} 手动验证码已取消`, 'warn', 2500);
+      return;
+    }
+
+    const code = raw.trim();
+    if (/^\d{6}$/.test(code)) {
+      await chrome.runtime.sendMessage({
+        type: 'SUBMIT_MANUAL_CODE',
+        source: 'sidepanel',
+        payload: { code },
+      });
+      showToast(`Step ${step} 已提交手动验证码`, 'success', 2500);
+      return;
+    }
+
+    showToast('请输入 6 位验证码', 'warn', 2500);
+  }
 }
 
 // ============================================================
@@ -420,6 +469,22 @@ inputInbucketHost.addEventListener('change', async () => {
   });
 });
 
+inputOutlookApiBaseUrl.addEventListener('change', async () => {
+  await chrome.runtime.sendMessage({
+    type: 'SAVE_SETTING',
+    source: 'sidepanel',
+    payload: { outlookApiBaseUrl: inputOutlookApiBaseUrl.value.trim() },
+  });
+});
+
+inputOutlookApiKey.addEventListener('change', async () => {
+  await chrome.runtime.sendMessage({
+    type: 'SAVE_SETTING',
+    source: 'sidepanel',
+    payload: { outlookApiKey: inputOutlookApiKey.value.trim() },
+  });
+});
+
 // ============================================================
 // Listen for Background broadcasts
 // ============================================================
@@ -516,6 +581,14 @@ chrome.runtime.onMessage.addListener((message) => {
           updateStopButtonState(false);
           break;
       }
+      break;
+    }
+
+    case 'MANUAL_CODE_REQUIRED': {
+      const { step, reason } = message.payload || {};
+      promptManualCode(step, reason).catch(err => {
+        showToast(`手动验证码输入失败: ${err.message}`, 'error');
+      });
       break;
     }
   }

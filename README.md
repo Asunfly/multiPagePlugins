@@ -2,7 +2,7 @@
 
 一个用于批量跑通 ChatGPT OAuth 注册/登录流程的 Chrome 扩展。
 
-当前版本基于侧边栏控制，支持单步执行、整套自动执行、停止当前流程、保存常用配置，以及通过 DuckDuckGo / QQ / 163 / Inbucket mailbox 协助获取验证码。
+当前版本基于侧边栏控制，支持单步执行、整套自动执行、停止当前流程、保存常用配置，以及通过 DuckDuckGo / QQ / 163 / Inbucket mailbox / OutlookEmail API 协助获取验证码。
 
 ## 当前能力
 
@@ -12,7 +12,7 @@
 - 支持自定义密码；留空时自动生成强密码
 - 自动显示当前使用中的密码，便于后续保存
 - 自动获取注册验证码与登录验证码
-- 支持 `QQ Mail`、`163 Mail`、`Inbucket mailbox`
+- 支持 `QQ Mail`、`163 Mail`、`Inbucket mailbox`、`OutlookEmail API`
 - 支持从 DuckDuckGo Email Protection 自动生成新的 `@duck.com` 地址
 - Step 5 同时兼容两种页面：
   - 页面要求填写 `birthday`
@@ -29,8 +29,10 @@
 - 你自己的 VPS 管理面板，且页面结构与当前脚本适配
 - 至少准备一种验证码接收方式：
   - DuckDuckGo `@duck.com` + QQ / 163 / Inbucket 转发
+  - 手动填写 Hotmail 邮箱 + OutlookEmail API
   - 手动填写一个可收信邮箱
 - 如果使用 `QQ` / `163` / `Inbucket`，对应页面需要提前能正常打开
+- 如果使用 `OutlookEmail API`，本地服务需要能从浏览器访问
 
 ## 安装
 
@@ -54,16 +56,18 @@ Step 1 和 Step 9 都依赖这个地址。
 
 ### `Mail`
 
-支持三种验证码来源：
+支持四种验证码来源：
 
 - `163 Mail`
 - `QQ Mail`
 - `Inbucket`
+- `OutlookEmail API`
 
 说明：
 
 - `QQ` 和 `163` 用于直接轮询网页邮箱
 - `Inbucket` 通过你在侧边栏里配置的 host 访问 `mailbox` 页面：`https://<your-inbucket-host>/m/<mailbox>/`
+- `OutlookEmail API` 直接请求你本地部署的接口，并同时检查 `inbox` 和 `junkemail`
 
 ### `Mailbox`
 
@@ -111,6 +115,23 @@ Step 3 使用的注册邮箱。
 
 - 当前 `Auto` 按钮只负责 DuckDuckGo 地址获取
 - 如果你使用 Inbucket，它只是验证码收件箱，不会自动生成 Inbucket 地址
+- 如果你使用 `OutlookEmail API`，这里需要手动填写正在注册的 Hotmail 邮箱
+
+### `API URL`
+
+仅当 `Mail = OutlookEmail API` 时显示。
+
+填写 OutlookEmail 服务地址，例如：
+
+```txt
+http://192.168.20.183:5010
+```
+
+### `API Key`
+
+仅当 `Mail = OutlookEmail API` 时显示。
+
+填写外部接口使用的 `X-API-Key`。
 
 ### `Password`
 
@@ -150,14 +171,14 @@ Step 3 使用的注册邮箱。
 
 1. Step 1 获取 VPS OAuth 链接
 2. Step 2 打开 OpenAI 注册页
-3. 尝试自动获取 Duck 邮箱
-4. 如果 Duck 自动获取失败，暂停并等待你在侧边栏填写邮箱后点击 `Continue`
+3. 如果 `Mail` 不是 `OutlookEmail API`，尝试自动获取 Duck 邮箱
+4. 如果 Duck 自动获取失败，或者 `OutlookEmail API` 模式下还没填写邮箱，暂停并等待你在侧边栏填写邮箱后点击 `Continue`
 5. 继续执行 Step 3 ~ Step 9
 
 也就是说：
 
 - 如果 Duck 邮箱可自动获取，整套流程更接近全自动
-- 如果不能自动获取，Auto 会在邮箱阶段暂停
+- 如果不能自动获取，或你使用 `OutlookEmail API` 但还没填 Hotmail 邮箱，Auto 会在邮箱阶段暂停
 
 ## 详细步骤说明
 
@@ -198,11 +219,14 @@ Step 3 使用的注册邮箱。
 - `content/qq-mail.js`
 - `content/mail-163.js`
 - `content/inbucket-mail.js`
+- `OutlookEmail API` 直连轮询
 
 邮件匹配规则以以下关键词为主：
 
 - 发件人：`openai`、`noreply`、`verify`、`auth`、`duckduckgo`、`forward`
 - 标题：`verify`、`verification`、`code`、`验证`、`confirm`
+
+如果自动获取失败，侧边栏会允许你手动输入 6 位验证码，提交后继续执行。
 
 ### Step 5: Fill Name / Birthday
 
@@ -227,6 +251,8 @@ Step 3 使用的注册邮箱。
 ### Step 7: Get Login Code
 
 与 Step 4 类似，但会使用稍微不同的关键词组合去找登录验证码邮件。
+
+如果自动获取失败，也支持手动输入验证码继续。
 
 ### Step 8: Manual OAuth Confirm
 
@@ -314,6 +340,7 @@ content/duck-mail.js       Duck 邮箱自动获取
 content/qq-mail.js         QQ 邮箱验证码轮询
 content/mail-163.js        163 邮箱验证码轮询
 content/inbucket-mail.js   Inbucket mailbox 验证码轮询
+lib/outlook-email-api.js   OutlookEmail API 验证码轮询
 sidepanel/                 侧边栏 UI
 ```
 

@@ -1,6 +1,7 @@
 // background.js — Service Worker: orchestration, state, tab management, message routing
 
 importScripts('data/names.js');
+importScripts('lib/outlook-email-api.js');
 
 const LOG_PREFIX = '[MultiPage:bg]';
 const DUCK_AUTOFILL_URL = 'https://duckduckgo.com/email/settings/autofill';
@@ -31,9 +32,13 @@ const DEFAULT_STATE = {
   logs: [],
   vpsUrl: '',
   customPassword: '',
-  mailProvider: '163', // 'qq' or '163'
+  mailProvider: '163',
   inbucketHost: '',
   inbucketMailbox: '',
+  signupCodeRequestedAt: 0,
+  loginCodeRequestedAt: 0,
+  outlookApiBaseUrl: '',
+  outlookApiKey: '',
 };
 
 async function getState() {
@@ -89,6 +94,8 @@ async function resetState() {
     'mailProvider',
     'inbucketHost',
     'inbucketMailbox',
+    'outlookApiBaseUrl',
+    'outlookApiKey',
   ]);
   await chrome.storage.session.clear();
   await chrome.storage.session.set({
@@ -102,6 +109,8 @@ async function resetState() {
     mailProvider: prev.mailProvider || '163',
     inbucketHost: prev.inbucketHost || '',
     inbucketMailbox: prev.inbucketMailbox || '',
+    outlookApiBaseUrl: prev.outlookApiBaseUrl || '',
+    outlookApiKey: prev.outlookApiKey || '',
   });
 }
 
@@ -594,6 +603,29 @@ async function handleMessage(message, sender) {
       return { ok: true };
     }
 
+    case 'SUBMIT_MANUAL_CODE': {
+      const code = String(message.payload?.code || '').trim();
+      if (!/^\d{6}$/.test(code)) {
+        throw new Error('Manual verification code must be 6 digits.');
+      }
+      if (!manualCodeWaiter) {
+        throw new Error('No manual verification code request is waiting.');
+      }
+      const waiter = manualCodeWaiter;
+      manualCodeWaiter = null;
+      waiter.resolve(code);
+      return { ok: true };
+    }
+
+    case 'CANCEL_MANUAL_CODE': {
+      if (manualCodeWaiter) {
+        const waiter = manualCodeWaiter;
+        manualCodeWaiter = null;
+        waiter.reject(new Error(message.payload?.reason || 'Manual verification code entry was cancelled.'));
+      }
+      return { ok: true };
+    }
+
     case 'SAVE_SETTING': {
       const updates = {};
       if (message.payload.vpsUrl !== undefined) updates.vpsUrl = message.payload.vpsUrl;
@@ -601,6 +633,8 @@ async function handleMessage(message, sender) {
       if (message.payload.mailProvider !== undefined) updates.mailProvider = message.payload.mailProvider;
       if (message.payload.inbucketHost !== undefined) updates.inbucketHost = message.payload.inbucketHost;
       if (message.payload.inbucketMailbox !== undefined) updates.inbucketMailbox = message.payload.inbucketMailbox;
+      if (message.payload.outlookApiBaseUrl !== undefined) updates.outlookApiBaseUrl = message.payload.outlookApiBaseUrl;
+      if (message.payload.outlookApiKey !== undefined) updates.outlookApiKey = message.payload.outlookApiKey;
       await setState(updates);
       return { ok: true };
     }
@@ -662,6 +696,7 @@ async function handleStepData(step, payload) {
 // Map of step -> { resolve, reject } for waiting on step completion
 const stepWaiters = new Map();
 let resumeWaiter = null;
+let manualCodeWaiter = null;
 
 function waitForStepComplete(step, timeoutMs = 120000) {
   return new Promise((resolve, reject) => {
@@ -720,6 +755,11 @@ async function requestStop() {
   if (resumeWaiter) {
     resumeWaiter.reject(new Error(STOP_ERROR_MESSAGE));
     resumeWaiter = null;
+  }
+
+  if (manualCodeWaiter) {
+    manualCodeWaiter.reject(new Error(STOP_ERROR_MESSAGE));
+    manualCodeWaiter = null;
   }
 
   await markRunningStepsStopped();
@@ -843,9 +883,12 @@ async function autoRunLoop(totalRuns) {
     const prevState = await getState();
     const keepSettings = {
       vpsUrl: prevState.vpsUrl,
+      email: prevState.mailProvider === 'outlook-api' ? prevState.email : null,
       mailProvider: prevState.mailProvider,
       inbucketHost: prevState.inbucketHost,
       inbucketMailbox: prevState.inbucketMailbox,
+      outlookApiBaseUrl: prevState.outlookApiBaseUrl,
+      outlookApiKey: prevState.outlookApiKey,
       autoRunning: true,
     };
     await resetState();
@@ -853,6 +896,9 @@ async function autoRunLoop(totalRuns) {
     // Tell side panel to reset all UI
     chrome.runtime.sendMessage({ type: 'AUTO_RUN_RESET' }).catch(() => {});
     await sleepWithStop(500);
+    if (keepSettings.email) {
+      broadcastDataUpdate({ email: keepSettings.email });
+    }
 
     await addLog(`=== Auto Run ${run}/${totalRuns} — Phase 1: Get OAuth link & open signup ===`, 'info');
     const status = (phase) => ({ type: 'AUTO_RUN_STATUS', payload: { phase, currentRun: run, totalRuns } });
@@ -864,17 +910,31 @@ async function autoRunLoop(totalRuns) {
       await executeStepAndWait(1, 2000);
       await executeStepAndWait(2, 2000);
 
+      const provider = (await getState()).mailProvider || '163';
       let emailReady = false;
-      try {
-        const duckEmail = await fetchDuckEmail({ generateNew: true });
-        await addLog(`=== Run ${run}/${totalRuns} — Duck email ready: ${duckEmail} ===`, 'ok');
-        emailReady = true;
-      } catch (err) {
-        await addLog(`Duck Mail auto-fetch failed: ${err.message}`, 'warn');
+      if (provider === 'outlook-api') {
+        const outlookState = await getState();
+        if (outlookState.email) {
+          await addLog(`=== Run ${run}/${totalRuns} — Using manual Outlook mailbox: ${outlookState.email} ===`, 'ok');
+          emailReady = true;
+        } else {
+          await addLog('OutlookEmail API mode requires a manually entered Hotmail email.', 'warn');
+        }
+      } else {
+        try {
+          const duckEmail = await fetchDuckEmail({ generateNew: true });
+          await addLog(`=== Run ${run}/${totalRuns} — Duck email ready: ${duckEmail} ===`, 'ok');
+          emailReady = true;
+        } catch (err) {
+          await addLog(`Duck Mail auto-fetch failed: ${err.message}`, 'warn');
+        }
       }
 
       if (!emailReady) {
-        await addLog(`=== Run ${run}/${totalRuns} PAUSED: Fetch Duck email or paste manually, then continue ===`, 'warn');
+        const hint = provider === 'outlook-api'
+          ? 'Paste Outlook/Hotmail email manually, then continue'
+          : 'Fetch Duck email or paste manually, then continue';
+        await addLog(`=== Run ${run}/${totalRuns} PAUSED: ${hint} ===`, 'warn');
         chrome.runtime.sendMessage(status('waiting_email')).catch(() => {});
 
         // Wait for RESUME_AUTO_RUN — sets a promise that resumeAutoRun resolves
@@ -936,6 +996,41 @@ function waitForResume() {
   return new Promise((resolve, reject) => {
     throwIfStopped();
     resumeWaiter = { resolve, reject };
+  });
+}
+
+function waitForManualCode(step, reason = '') {
+  return new Promise((resolve, reject) => {
+    throwIfStopped();
+
+    if (manualCodeWaiter) {
+      manualCodeWaiter.reject(new Error('Manual verification code request was replaced by a new one.'));
+      manualCodeWaiter = null;
+    }
+
+    const timer = setTimeout(() => {
+      if (manualCodeWaiter && manualCodeWaiter.step === step) {
+        manualCodeWaiter = null;
+      }
+      reject(new Error(`Step ${step} manual verification code timed out after 300s`));
+    }, 300000);
+
+    manualCodeWaiter = {
+      step,
+      resolve: (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      },
+      reject: (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    };
+
+    chrome.runtime.sendMessage({
+      type: 'MANUAL_CODE_REQUIRED',
+      payload: { step, reason },
+    }).catch(() => {});
   });
 }
 
@@ -1004,6 +1099,7 @@ async function executeStep3(state) {
 
   const password = state.customPassword || generatePassword();
   await setPasswordState(password);
+  await setState({ signupCodeRequestedAt: Date.now() });
 
   // Save account record
   const accounts = state.accounts || [];
@@ -1027,6 +1123,23 @@ async function executeStep3(state) {
 
 function getMailConfig(state) {
   const provider = state.mailProvider || 'qq';
+  if (provider === 'outlook-api') {
+    const baseUrl = MultiPageOutlookEmailApi.normalizeBaseUrl(state.outlookApiBaseUrl);
+    const apiKey = (state.outlookApiKey || '').trim();
+    if (!baseUrl) {
+      return { error: 'OutlookEmail API URL is empty or invalid.' };
+    }
+    if (!apiKey) {
+      return { error: 'OutlookEmail API key is empty.' };
+    }
+    return {
+      provider,
+      mode: 'api',
+      label: 'OutlookEmail API',
+      baseUrl,
+      apiKey,
+    };
+  }
   if (provider === '163') {
     return { source: 'mail-163', url: 'https://mail.163.com/js6/main.jsp?df=mail163_letter#module=mbox.ListModule%7C%7B%22fid%22%3A1%2C%22order%22%3A%22date%22%2C%22desc%22%3Atrue%7D', label: '163 Mail' };
   }
@@ -1065,9 +1178,74 @@ function normalizeInbucketOrigin(rawValue) {
   }
 }
 
+async function pollOutlookApiCode(mail, email, step) {
+  if (!email) {
+    throw new Error('No email address. Paste Hotmail email in Side Panel first.');
+  }
+
+  const code = await MultiPageOutlookEmailApi.pollForOpenAIMessageCode({
+    baseUrl: mail.baseUrl,
+    apiKey: mail.apiKey,
+    email,
+    timeoutMs: 120000,
+    intervalMs: 3000,
+    requestTimeoutMs: 30000,
+  });
+
+  if (!code) {
+    throw new Error(`No matching verification email found via ${mail.label} within 120s.`);
+  }
+
+  await addLog(`Step ${step}: ${mail.label} returned verification code`, 'ok');
+  return code;
+}
+
+async function requestManualVerificationCode(step, reason) {
+  await addLog(`Step ${step}: Auto retrieval failed, waiting for manual code input. ${reason}`, 'warn');
+  const code = await waitForManualCode(step, reason);
+  await addLog(`Step ${step}: Manual verification code received`, 'ok');
+  return code;
+}
+
 async function executeStep4(state) {
   const mail = getMailConfig(state);
   if (mail.error) throw new Error(mail.error);
+  if (mail.mode === 'api') {
+    await addLog(`Step 4: Polling ${mail.label} for ${state.email}...`);
+    let code = '';
+    try {
+      code = await MultiPageOutlookEmailApi.pollForOpenAIMessageCode({
+        baseUrl: mail.baseUrl,
+        apiKey: mail.apiKey,
+        email: state.email,
+        timeoutMs: 120000,
+        intervalMs: 3000,
+        requestTimeoutMs: 30000,
+        notBeforeMs: state.signupCodeRequestedAt || state.flowStartTime || 0,
+      });
+      if (!code) {
+        throw new Error(`No matching verification email found via ${mail.label} within 120s.`);
+      }
+      await addLog(`Step 4: ${mail.label} returned verification code`, 'ok');
+    } catch (error) {
+      code = await requestManualVerificationCode(4, error.message);
+    }
+    await setState({ lastEmailTimestamp: Date.now() });
+    await addLog(`Step 4: Got verification code: ${code}`);
+
+    const signupTabId = await getTabId('signup-page');
+    if (signupTabId) {
+      await chrome.tabs.update(signupTabId, { active: true });
+      await sendToContentScript('signup-page', {
+        type: 'FILL_CODE',
+        step: 4,
+        source: 'background',
+        payload: { code },
+      });
+      return;
+    }
+    throw new Error('Signup page tab was closed. Cannot fill verification code.');
+  }
   await addLog(`Step 4: Opening ${mail.label}...`);
 
   // For mail tabs, only create if not alive — don't navigate (preserves login session)
@@ -1104,7 +1282,22 @@ async function executeStep4(state) {
   });
 
   if (result && result.error) {
-    throw new Error(result.error);
+    const code = await requestManualVerificationCode(4, result.error);
+    await setState({ lastEmailTimestamp: Date.now() });
+    await addLog(`Step 4: Got verification code: ${code}`);
+
+    const signupTabId = await getTabId('signup-page');
+    if (signupTabId) {
+      await chrome.tabs.update(signupTabId, { active: true });
+      await sendToContentScript('signup-page', {
+        type: 'FILL_CODE',
+        step: 4,
+        source: 'background',
+        payload: { code },
+      });
+      return;
+    }
+    throw new Error('Signup page tab was closed. Cannot fill verification code.');
   }
 
   if (result && result.code) {
@@ -1160,6 +1353,7 @@ async function executeStep6(state) {
   await addLog(`Step 6: Opening OAuth URL for login...`);
   // Reuse the signup-page tab — navigate it to the OAuth URL
   await reuseOrCreateTab('signup-page', state.oauthUrl);
+  await setState({ loginCodeRequestedAt: Date.now() });
 
   // signup-page.js will inject (same auth.openai.com domain) and handle login
   await sendToContentScript('signup-page', {
@@ -1177,6 +1371,41 @@ async function executeStep6(state) {
 async function executeStep7(state) {
   const mail = getMailConfig(state);
   if (mail.error) throw new Error(mail.error);
+  if (mail.mode === 'api') {
+    await addLog(`Step 7: Polling ${mail.label} for ${state.email}...`);
+    let code = '';
+    try {
+      code = await MultiPageOutlookEmailApi.pollForOpenAIMessageCode({
+        baseUrl: mail.baseUrl,
+        apiKey: mail.apiKey,
+        email: state.email,
+        timeoutMs: 120000,
+        intervalMs: 3000,
+        requestTimeoutMs: 30000,
+        notBeforeMs: state.loginCodeRequestedAt || state.lastEmailTimestamp || state.flowStartTime || 0,
+      });
+      if (!code) {
+        throw new Error(`No matching verification email found via ${mail.label} within 120s.`);
+      }
+      await addLog(`Step 7: ${mail.label} returned verification code`, 'ok');
+    } catch (error) {
+      code = await requestManualVerificationCode(7, error.message);
+    }
+    await addLog(`Step 7: Got login verification code: ${code}`);
+
+    const signupTabId = await getTabId('signup-page');
+    if (signupTabId) {
+      await chrome.tabs.update(signupTabId, { active: true });
+      await sendToContentScript('signup-page', {
+        type: 'FILL_CODE',
+        step: 7,
+        source: 'background',
+        payload: { code },
+      });
+      return;
+    }
+    throw new Error('Auth page tab was closed. Cannot fill verification code.');
+  }
   await addLog(`Step 7: Opening ${mail.label}...`);
 
   const alive = await isTabAlive(mail.source);
@@ -1212,7 +1441,21 @@ async function executeStep7(state) {
   });
 
   if (result && result.error) {
-    throw new Error(result.error);
+    const code = await requestManualVerificationCode(7, result.error);
+    await addLog(`Step 7: Got login verification code: ${code}`);
+
+    const signupTabId = await getTabId('signup-page');
+    if (signupTabId) {
+      await chrome.tabs.update(signupTabId, { active: true });
+      await sendToContentScript('signup-page', {
+        type: 'FILL_CODE',
+        step: 7,
+        source: 'background',
+        payload: { code },
+      });
+      return;
+    }
+    throw new Error('Auth page tab was closed. Cannot fill verification code.');
   }
 
   if (result && result.code) {
